@@ -52,7 +52,7 @@ export const INITIAL_APP_STATE: AppState = {
     imageProject: "debian-cloud",
     diskSizeGb: 50,
     scopes: "cloud-platform",
-    serviceAccount: "default",
+    serviceAccount: "",
     enableExternalIP: true,
     tags: ["sap-telemetry", "secops-collector"]
   },

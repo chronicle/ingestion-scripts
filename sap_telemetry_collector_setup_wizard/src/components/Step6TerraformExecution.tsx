@@ -7,8 +7,9 @@ import {
   generateStartupScript
 } from '../utils/terraformGenerator';
 import {generateFullBootstrapScript, generatePurgeScript} from '../utils/cliGenerator';
-import {createGceInstance, getGceSerialPortOutput} from '../utils/gcpApi';
+import {createGceInstance, getGceSerialPortOutput, getWizardCsrfHeaders, resolveVmServiceAccount} from '../utils/gcpApi';
 import {ArchitectureDiagram} from './ArchitectureDiagram';
+import {CodeBlock} from './CodeBlock';
 import {
   Terminal,
   Info,
@@ -94,9 +95,8 @@ This package contains Terraform files and shell scripts to deploy the SAP Teleme
   - gs://${state.gcs.bucketName}/state/
 
 ## Standalone Shell Execution
-1. Impersonate Service Account: \`gcloud config set auth/impersonate_service_account sap-collector-wizard-sa@${state.gcs.projectId || '<PROJECT_ID>'}.iam.gserviceaccount.com\`
-2. Run deployment: \`chmod +x deploy.sh && ./deploy.sh\`
-3. Run teardown: \`chmod +x purge_wizard_artifacts.sh && ./purge_wizard_artifacts.sh\`
+1. Run deployment using your authenticated operator \`gcloud\` identity: \`chmod +x deploy.sh && ./deploy.sh\`
+2. Run teardown: \`chmod +x purge_wizard_artifacts.sh && ./purge_wizard_artifacts.sh\`
 
 ## Offline Terraform Execution
 1. Initialize Terraform: \`terraform init\`
@@ -226,7 +226,7 @@ This package contains Terraform files and shell scripts to deploy the SAP Teleme
             `==============================================================================`,
             `[ERROR] Installation Halting: VM Provisioning failed on Google Compute Engine API.`,
             `[ERROR] Reason: ${gceResult.error || 'Permission denied or API error.'}`,
-            `[ERROR] Remediation: Ensure Service Account "${state.cloudRunServiceAccount || 'sap-collector-wizard-sa'}" has 'roles/compute.instanceAdmin.v1' assigned.`,
+            `[ERROR] Remediation: Ensure Cloud Run SA "${state.cloudRunServiceAccount || `sap-collector-wizard-sa@${state.gcs.projectId || '<PROJECT_ID>'}.iam.gserviceaccount.com`}" has 'roles/compute.instanceAdmin.v1' and 'roles/iam.serviceAccountUser' scoped to the dedicated VM SA (${resolveVmServiceAccount(state.gce.projectId || state.gcs.projectId || '<PROJECT_ID>', state.gce.serviceAccount)}).`,
             `==============================================================================`
           ]);
           setIsExecuting(false);
@@ -250,9 +250,9 @@ This package contains Terraform files and shell scripts to deploy the SAP Teleme
           pollAttempts++;
           try {
             const { contents, nextOffset } = await getGceSerialPortOutput(
-              state.gcs.projectId,
-              state.gce.zone,
-              state.gce.vmName,
+              state.gce.projectId || state.gcs.projectId,
+              state.gce.zone || 'us-central1-a',
+              state.gce.vmName || 'sap-telemetry-collector-vm',
               lastOffset
             );
 
@@ -287,7 +287,10 @@ This package contains Terraform files and shell scripts to deploy the SAP Teleme
                   try {
                     fetch('/api/log', {
                       method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
+                      headers: {
+                        'Content-Type': 'application/json',
+                        ...getWizardCsrfHeaders(),
+                      },
                       body: JSON.stringify({ log: formattedLine })
                     }).catch(() => {});
                   } catch (e) {}
@@ -370,8 +373,19 @@ This package contains Terraform files and shell scripts to deploy the SAP Teleme
     activeIntervalRef.current = interval;
   };
 
-  const project = state.gcs.projectId || '<PROJECT_ID>';
+  const project = state.gce.projectId || state.gcs.projectId || '<PROJECT_ID>';
+  const bucketName = state.gcs.bucketName || '<BUCKET_NAME>';
   const saEmail = `sap-collector-wizard-sa@${project}.iam.gserviceaccount.com`;
+  const vmSaEmail = resolveVmServiceAccount(project, state.gce.serviceAccount);
+
+  const shQuote = (val: string): string => `'${val.replace(/'/g, `'\\''`)}'`;
+
+  const vmRuntimeIamCommands = [
+    '# Bucket-scoped access so the collector VM can read config/JCo and write state/',
+    `gcloud storage buckets add-iam-policy-binding ${shQuote(`gs://${bucketName}`)} \\`,
+    `  --member=${shQuote(`serviceAccount:${vmSaEmail}`)} \\`,
+    `  --role='roles/storage.objectUser'`,
+  ].join('\n');
 
   return (
     <div className="flex-1 overflow-y-auto bg-[#F8F9FA] p-8">
@@ -407,31 +421,51 @@ This package contains Terraform files and shell scripts to deploy the SAP Teleme
             </div>
 
             <div className="space-y-1.5 pt-2">
-              <label className="block text-xs font-semibold text-slate-600">Assigned Roles</label>
+              <label className="block text-xs font-semibold text-slate-600">Assigned Standard Provisioning Roles</label>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <div className="flex items-center justify-between p-2 bg-slate-50 border border-slate-200/60 rounded-md text-[11px]">
+                <div className="flex items-center justify-between gap-2 p-2 bg-slate-50 border border-slate-200/60 rounded-md text-[11px]">
                   <code className="font-mono text-slate-800 font-bold text-[11px]">roles/compute.instanceAdmin.v1</code>
-                  <span className="text-slate-500 text-[10px]">Create & manage GCE VM collector instance</span>
+                  <span className="text-slate-500 text-[10px] shrink-0">Provision GCE VM &amp; read serial logs</span>
                 </div>
-                <div className="flex items-center justify-between p-2 bg-slate-50 border border-slate-200/60 rounded-md text-[11px]">
-                  <code className="font-mono text-slate-800 font-bold text-[11px]">roles/storage.admin</code>
-                  <span className="text-slate-500 text-[10px]">Create GCS config bucket & upload files</span>
+                <div className="flex items-center justify-between gap-2 p-2 bg-slate-50 border border-slate-200/60 rounded-md text-[11px]">
+                  <code className="font-mono text-slate-800 font-bold text-[11px]">roles/storage.editor</code>
+                  <span className="text-slate-500 text-[10px] shrink-0">Create GCS config bucket</span>
                 </div>
-                <div className="flex items-center justify-between p-2 bg-slate-50 border border-slate-200/60 rounded-md text-[11px]">
-                  <code className="font-mono text-slate-800 font-bold text-[11px]">roles/iam.serviceAccountAdmin</code>
-                  <span className="text-slate-500 text-[10px]">Manage runtime VM service account</span>
+                <div className="flex items-center justify-between gap-2 p-2 bg-slate-50 border border-slate-200/60 rounded-md text-[11px]">
+                  <code className="font-mono text-slate-800 font-bold text-[11px]">roles/storage.objectCreator</code>
+                  <span className="text-slate-500 text-[10px] shrink-0">Upload config &amp; folder markers</span>
                 </div>
-                <div className="flex items-center justify-between p-2 bg-slate-50 border border-slate-200/60 rounded-md text-[11px]">
-                  <code className="font-mono text-slate-800 font-bold text-[11px]">roles/iam.securityAdmin</code>
-                  <span className="text-slate-500 text-[10px]">Manage security policy bindings</span>
-                </div>
-                <div className="flex items-center justify-between p-2 bg-slate-50 border border-slate-200/60 rounded-md text-[11px]">
+                <div className="flex items-center justify-between gap-2 p-2 bg-slate-50 border border-slate-200/60 rounded-md text-[11px]">
                   <code className="font-mono text-slate-800 font-bold text-[11px]">roles/iam.serviceAccountUser</code>
-                  <span className="text-slate-500 text-[10px]">Attach service account to GCE VM instance</span>
+                  <span className="text-slate-500 text-[10px] shrink-0">Scoped to sap-collector-vm-sa only</span>
                 </div>
               </div>
             </div>
           </div>
+        </div>
+
+        {/* Dedicated VM Runtime IAM Prerequisites Card */}
+        <div className="bg-amber-50/70 p-5 rounded-xl border border-amber-200 shadow-2xs space-y-3">
+          <div className="flex items-center justify-between gap-2 text-amber-900">
+            <div className="flex items-center gap-2">
+              <Info className="w-4 h-4 text-amber-700 shrink-0" />
+              <h3 className="text-xs font-bold uppercase tracking-wider">
+                Required VM Runtime Bucket Access ({vmSaEmail})
+              </h3>
+            </div>
+            <span className="px-2 py-0.5 bg-amber-100 text-amber-800 border border-amber-300 rounded text-[10px] font-semibold shrink-0">
+              Run Before Starting Collector
+            </span>
+          </div>
+          <p className="text-xs text-amber-900/90 leading-relaxed">
+            <code className="font-mono">deploy_wizard_cloud_run.sh</code> binds <code className="font-mono">roles/secretmanager.secretAccessor</code> and <code className="font-mono">roles/monitoring.metricWriter</code> to this dedicated VM service account at the project level. Run this bucket-scoped command once using an IAM-privileged operator identity so the container can read <code className="font-mono">gs://{bucketName}</code> config/JCo files and write state:
+          </p>
+          <CodeBlock
+            code={vmRuntimeIamCommands}
+            language="bash"
+            title="grant_vm_runtime_iam.sh"
+            showLineNumbers={false}
+          />
         </div>
 
         {/* Architecture Visualizer */}

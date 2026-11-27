@@ -1,5 +1,23 @@
 import {AppState} from '../types';
 
+const DEFAULT_VM_SA_NAME = 'sap-collector-vm-sa';
+
+/**
+ * Resolves the dedicated least-privilege VM runtime service account email.
+ * Never falls back to the legacy Compute Engine `default` service account or
+ * the Cloud Run orchestrator service account (`sap-collector-wizard-sa`).
+ */
+export function resolveVmServiceAccount(
+    projectId: string, configuredSa?: string): string {
+  const trimmed = (configuredSa || '').trim();
+  if (trimmed && trimmed !== 'default' &&
+      !trimmed.toLowerCase().startsWith('sap-collector-wizard-sa@')) {
+    return trimmed;
+  }
+  const safeProjectId = (projectId || '').trim() || '<PROJECT_ID>';
+  return `${DEFAULT_VM_SA_NAME}@${safeProjectId}.iam.gserviceaccount.com`;
+}
+
 /**
  * Generates the main.tf Terraform file defining the GCE VM instance with the
  * telemetry collector startup script.
@@ -95,9 +113,7 @@ export function generateVariablesTf(state: AppState): string {
       (zone.includes('-') ? zone.substring(0, zone.lastIndexOf('-')) :
                             'us-central1');
   const serviceAccount =
-      (state.gce.serviceAccount && state.gce.serviceAccount !== 'default') ?
-      state.gce.serviceAccount :
-      (state.cloudRunServiceAccount || state.gce.serviceAccount || 'default');
+      resolveVmServiceAccount(projectId, state.gce.serviceAccount);
 
   return `variable "project_id" {
   type        = string
@@ -189,9 +205,7 @@ export function generateTfVars(state: AppState): string {
       (zone.includes('-') ? zone.substring(0, zone.lastIndexOf('-')) :
                             'us-central1');
   const serviceAccount =
-      (state.gce.serviceAccount && state.gce.serviceAccount !== 'default') ?
-      state.gce.serviceAccount :
-      (state.cloudRunServiceAccount || state.gce.serviceAccount || 'default');
+      resolveVmServiceAccount(projectId, state.gce.serviceAccount);
 
   return `project_id         = "${projectId}"
 region             = "${region}"

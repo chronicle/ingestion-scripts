@@ -1,5 +1,6 @@
-import React from 'react';
+import React, {useState} from 'react';
 import {AppState, GceConfig} from '../types';
+import {resolveVmServiceAccount} from '../utils/gcpApi';
 import {Cpu} from 'lucide-react';
 
 interface Props {
@@ -13,7 +14,12 @@ interface Props {
  * including machine specs, VPC network, disk size, and service account.
  */
 export const Step3GceConfig: React.FC<Props> = ({ gce, onChange, fullState }) => {
-  const effectiveProjectId = gce.projectId || fullState?.gcs?.projectId || '';
+  const effectiveProjectId = (gce.projectId || fullState?.gcs?.projectId || '').trim();
+  const displayProjectId = effectiveProjectId || '<project-id>';
+  const defaultVmSa = `sap-collector-vm-sa@${displayProjectId}.iam.gserviceaccount.com`;
+  const resolvedVmSa = resolveVmServiceAccount(displayProjectId, gce.serviceAccount);
+  const currentCustomSa = resolvedVmSa !== defaultVmSa ? resolvedVmSa : '';
+  const [useCustomSa, setUseCustomSa] = useState<boolean>(Boolean(currentCustomSa));
 
   const update = <K extends keyof GceConfig>(key: K, val: GceConfig[K]) => {
     onChange({
@@ -142,8 +148,59 @@ export const Step3GceConfig: React.FC<Props> = ({ gce, onChange, fullState }) =>
               <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
                 <div className="text-[10px] font-bold text-slate-400 uppercase">Scopes</div>
                 <div className="text-xs font-mono font-bold text-slate-800 mt-1">{gce.scopes}</div>
-                <div className="text-[10px] text-slate-500">Full Cloud Access</div>
+                <div className="text-[10px] text-slate-500">Bounded by attached VM SA IAM roles</div>
               </div>
+            </div>
+
+            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-[10px] font-bold text-slate-400 uppercase">
+                    VM Runtime Service Account
+                  </div>
+                  <div className="text-xs font-mono font-bold text-slate-800 mt-0.5 break-all">
+                    {useCustomSa && currentCustomSa ? currentCustomSa : defaultVmSa}
+                  </div>
+                </div>
+                <span className="px-2 py-0.5 bg-blue-100 text-[#1A73E8] border border-blue-200 rounded text-[10px] font-semibold shrink-0">
+                  {useCustomSa && currentCustomSa ? 'Custom Override' : 'Auto-Managed by Deploy Script'}
+                </span>
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-[11px] text-slate-600 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={useCustomSa}
+                  onChange={(e) => {
+                    const enabled = e.target.checked;
+                    setUseCustomSa(enabled);
+                    if (!enabled) {
+                      update('serviceAccount', '');
+                    }
+                  }}
+                  className="w-3.5 h-3.5 text-[#1A73E8] border-slate-300 rounded focus:ring-[#1A73E8]"
+                />
+                <span>Override with a custom VM service account (offline Terraform / custom Cloud Run config only)</span>
+              </label>
+
+              {useCustomSa ? (
+                <div className="space-y-1">
+                  <input
+                    type="text"
+                    value={gce.serviceAccount === 'default' ? '' : (gce.serviceAccount ?? '')}
+                    onChange={(e) => update('serviceAccount', e.target.value.trim())}
+                    placeholder={defaultVmSa}
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-md focus:ring-2 focus:ring-[#1A73E8] font-mono"
+                  />
+                  <span className="text-[10px] text-amber-700 block">
+                    On Cloud Run deployments, custom values will be rejected unless <code className="font-mono">ALLOWED_VM_SERVICE_ACCOUNT</code> is updated and <code className="font-mono">roles/iam.serviceAccountUser</code> is bound for <code className="font-mono">sap-collector-wizard-sa</code> on that account. Uncheck to revert to <code className="font-mono">sap-collector-vm-sa</code>.
+                  </span>
+                </div>
+              ) : (
+                <span className="text-[10px] text-slate-500 block">
+                  Automatically created and scoped by <code className="font-mono">deploy_wizard_cloud_run.sh</code>. No manual entry required.
+                </span>
+              )}
             </div>
           </div>
         </div>

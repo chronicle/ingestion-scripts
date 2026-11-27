@@ -11,6 +11,7 @@ import {
   Shield
 } from 'lucide-react';
 import {AppState} from '../types';
+import {resolveVmServiceAccount} from '../utils/gcpApi';
 
 interface Props {
   state: AppState;
@@ -209,7 +210,7 @@ export const ArchitectureDiagram: React.FC<Props> = ({ state }) => {
               </div>
               <div>
                 <span className="text-slate-500 font-medium mr-1.5">Attached SA:</span>
-                <span className="font-mono text-slate-800 font-semibold">{gce.serviceAccount || 'sap-telemetry-collector-sa'}</span>
+                <span className="font-mono text-slate-800 font-semibold">{resolveVmServiceAccount(gce.projectId || gcs.projectId || '<PROJECT_ID>', gce.serviceAccount)}</span>
               </div>
             </div>
           </div>
