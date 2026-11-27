@@ -4,11 +4,14 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --port=3000",
+    "dev": "vite --host=127.0.0.1 --port=3000",
     "build": "vite build",
-    "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "start": "node server.mjs",
+    "preview": "vite preview --host=127.0.0.1",
+    "clean": "rm -rf dist",
+    "lint": "tsc --noEmit",
+    "test": "node --test gcp_bff_proxy.test.mjs && npm run test:frontend",
+    "test:frontend": "node -e \"import('node:fs').then(async fs => { const files = ['src/utils/gcpApi.test.ts', 'src/utils/generators.test.ts', 'src/components/wizardComponents.test.tsx'].filter(f => fs.existsSync(f)); if (!files.length) return; const {join} = await import('node:path'); const {execFileSync} = await import('node:child_process'); const esbuild = await import('esbuild'); const outdir = fs.mkdtempSync('.test-tmp-'); try { await esbuild.build({entryPoints: files, bundle: true, format: 'esm', platform: 'node', packages: 'external', outbase: 'src', outExtension: {'.js': '.mjs'}, outdir}); execFileSync(process.execPath, ['--test', ...files.map(f => join(outdir, f.slice(4).replace(/\\.tsx?$/, '.mjs')))], {stdio: 'inherit'}); } finally { fs.rmSync(outdir, {recursive: true, force: true}); } })\""
   },
   "dependencies": {
     "jszip": "^3.10.1",

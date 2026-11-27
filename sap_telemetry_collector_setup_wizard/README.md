@@ -14,6 +14,42 @@ from SAP NetWeaver systems into Google Cloud SecOps.
 
 ---
 
+## Security Architecture
+
+This wizard serves a React SPA backed by a hardened, zero-dependency Node.js
+Backend-for-Frontend (BFF) (`server.mjs` and `gcp_bff_proxy.mjs`).
+
+- **No open wildcard proxy**: Only the 4 specific Google Cloud REST API
+  endpoints used by the wizard are permitted (bucket creation, uploading
+  `config/collector_config.json` / `jco/` / `state/` markers, GCE instance
+  creation, and reading serial port 1 logs). Outbound requests are pinned to
+  `https://storage.googleapis.com` and `https://compute.googleapis.com` with
+  redirects disabled (`redirect: 'error'`).
+- **CSRF & cross-site request guards**: All `/api/*` requests fail-closed unless
+  they pass `Host` validation, `Sec-Fetch-Site: same-origin`, `Origin`
+  validation, and a per-instance cryptographic `X-Setup-Wizard-CSRF` token
+  injected into `index.html`.
+- **Dual service accounts (standard predefined IAM roles)**:
+  - **Wizard orchestrator SA**
+    (`sap-collector-wizard-sa@<PROJECT_ID>.iam.gserviceaccount.com`): Attached
+    to Cloud Run with standard predefined provisioning roles only
+    (`roles/compute.instanceAdmin.v1`, `roles/storage.editor`, and
+    `roles/storage.objectCreator` — no `roles/storage.admin`, IAM policy admin,
+    or Secret Manager admin).
+  - **Collector VM runtime SA**
+    (`sap-collector-vm-sa@<PROJECT_ID>.iam.gserviceaccount.com`): Dedicated
+    identity attached to the provisioned GCE VM with
+    `roles/secretmanager.secretAccessor` and `roles/monitoring.metricWriter`.
+    `roles/iam.serviceAccountUser` is bound to `sap-collector-wizard-sa`
+    **exclusively on this single service account** (never project-wide).
+- **In-memory tokens only**: Access tokens are fetched from the GCE metadata
+  server in memory with TTL-based refresh and are never written to disk.
+- **Authorization boundary**: Only grant `roles/run.invoker` on the Cloud Run
+  service to trusted administrators authorized to provision collector
+  infrastructure in the target project.
+
+---
+
 ## Automated Deployment to Google Cloud Run
 
 To deploy the wizard as a web application on Google Cloud Run inside your
@@ -23,8 +59,8 @@ GCP project:
 
 - [Google Cloud CLI (`gcloud`)](https://cloud.google.com/sdk/docs/install)
   installed and authenticated (`gcloud auth login`).
-- A GCP project with permissions to create Cloud Run services and service
-  accounts.
+- A GCP project with permissions to create Cloud Run services, service
+  accounts, and IAM policy bindings (no custom IAM role creation required).
 
 ### Deployment Steps
 
@@ -45,16 +81,22 @@ chmod +x deploy_wizard_cloud_run.sh
    `cloudbuild.googleapis.com`, `compute.googleapis.com`,
    `storage.googleapis.com`, `secretmanager.googleapis.com`,
    `iam.googleapis.com`).
-3. **Creates Service Account**: Provisions a dedicated Cloud Run runtime
-   service account
-   (`sap-collector-wizard-sa@<PROJECT_ID>.iam.gserviceaccount.com`).
-4. **Binds Minimal IAM**: Grants least-privilege runtime logging permissions
-   (`roles/logging.logWriter`). Administrative provisioning roles are reserved
-   for the operator running Terraform or shell deployment scripts
-   (`deploy.sh`).
-5. **Builds & Deploys**: Builds the container via Google Cloud Build and deploys
-   the service `sap-telemetry-collector-setup-wizard` to Cloud Run in
-   `us-central1` with `--no-allow-unauthenticated`.
+3. **Creates Dedicated Service Accounts**: Provisions both the Cloud Run
+   orchestrator SA (`sap-collector-wizard-sa@<PROJECT_ID>.iam.gserviceaccount.com`)
+   and the collector VM runtime SA (`sap-collector-vm-sa@<PROJECT_ID>.iam.gserviceaccount.com`).
+4. **Applies Standard IAM Bindings & Cleans Legacy Roles**: Binds
+   `roles/compute.instanceAdmin.v1`, `roles/storage.editor`, and
+   `roles/storage.objectCreator` to `sap-collector-wizard-sa`, scopes
+   `roles/iam.serviceAccountUser` strictly to `sap-collector-vm-sa`, binds
+   `roles/secretmanager.secretAccessor` and `roles/monitoring.metricWriter` to
+   `sap-collector-vm-sa`, and revokes any legacy broad project-level admin
+   roles from previous deployments.
+5. **Builds & Deploys**: Builds the non-root Node.js container via Cloud Build
+   and deploys `sap-telemetry-collector-setup-wizard` to Cloud Run with
+   `--no-allow-unauthenticated`, `--max-instances=1`, environment pins
+   (`ALLOWED_GCP_PROJECT_ID`, `ALLOWED_VM_SERVICE_ACCOUNT`), and a
+   per-deployment HMAC secret (`WIZARD_CSRF_SECRET`) so CSRF tokens remain valid
+   across Cloud Run scale-to-zero cold starts.
 6. **Outputs Connection Details**: Displays the deployed service URL and proxy
    access instructions.
 
@@ -80,15 +122,89 @@ The proxy attaches your active `gcloud` identity credentials to requests,
 allowing you to securely navigate the wizard in your browser without exposing
 the service to unauthenticated public traffic.
 
+### Granting Collector VM Bucket Access (Before Step 6 Install)
+
+After the wizard creates your GCS configuration bucket in **Step 2** (and you
+upload your SAP JCo files to `gs://<BUCKET_NAME>/jco/`), grant bucket-scoped
+storage access to the dedicated **collector VM service account**
+(`sap-collector-vm-sa`) before running VM installation in **Step 6**:
+
+```bash
+# Bucket-scoped access for reading config/JCo and writing collector state
+gcloud storage buckets add-iam-policy-binding gs://<BUCKET_NAME> \
+  --member="serviceAccount:sap-collector-vm-sa@<PROJECT_ID>.iam.gserviceaccount.com" \
+  --role="roles/storage.objectUser"
+```
+
+> [!NOTE]
+> `deploy_wizard_cloud_run.sh` already grants
+> `roles/secretmanager.secretAccessor` and `roles/monitoring.metricWriter` to
+> `sap-collector-vm-sa` at the project level. For stricter Secret Manager
+> isolation, revoke the project-level binding and bind
+> `roles/secretmanager.secretAccessor` directly on each SAP credential secret
+> instead.
+
+### Local Development & Unit Tests
+
+When developing UI changes locally, Vite binds strictly to loopback
+(`127.0.0.1:3000`) with no local GCP credential proxy (live provisioning runs
+exclusively via the deployed Cloud Run BFF server):
+
+```bash
+npm ci
+npm run dev
+```
+
+To run the BFF security unit tests:
+
+```bash
+npm test
+```
+
+### Upgrading Existing Deployments
+
+If you previously deployed an earlier version of this wizard, re-run
+`./deploy_wizard_cloud_run.sh` to automatically re-deploy the hardened image
+and revoke legacy broad project-level IAM bindings (`roles/storage.admin`,
+`roles/iam.serviceAccountAdmin`, `roles/iam.securityAdmin`,
+`roles/iam.serviceAccountUser`, `roles/secretmanager.admin`, and
+`roles/logging.logWriter`) from `sap-collector-wizard-sa`. To revoke them
+manually without redeploying:
+
+```bash
+for ROLE in \
+  roles/storage.admin \
+  roles/iam.serviceAccountAdmin \
+  roles/iam.securityAdmin \
+  roles/iam.serviceAccountUser \
+  roles/secretmanager.admin \
+  roles/logging.logWriter; do
+  gcloud projects remove-iam-policy-binding <PROJECT_ID> \
+    --member="serviceAccount:sap-collector-wizard-sa@<PROJECT_ID>.iam.gserviceaccount.com" \
+    --role="${ROLE}" --quiet || true
+done
+```
+
 ### Teardown and Cleanup
 
-Once you have completed configuring and provisioning the SAP Telemetry
-Collector, you can tear down the setup wizard and its staging resources:
+Because the wizard is a provisioning tool and not a long-lived service, delete
+the Cloud Run service once SAP Telemetry Collector setup is complete:
 
 ```bash
 chmod +x purge_wizard_artifacts.sh
 ./purge_wizard_artifacts.sh
 ```
+
+> [!NOTE]
+> `purge_wizard_artifacts.sh` removes the Cloud Run service, GCE VM, IAM
+> bindings, service accounts, and GCS bucket (plus any legacy custom role if
+> present). To delete **only** the temporary Cloud Run wizard service while
+> keeping your running collector VM and bucket intact, run:
+>
+> ```bash
+> gcloud run services delete sap-telemetry-collector-setup-wizard \
+>   --region us-central1 --project <PROJECT_ID>
+> ```
 
 ---
 

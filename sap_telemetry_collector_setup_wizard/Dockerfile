@@ -2,15 +2,19 @@
 FROM node:20-alpine AS builder
 WORKDIR /app
 COPY package*.json ./
-RUN npm install
+RUN npm ci
 COPY . .
 RUN npm run build
 
-# Stage 2: Serve using Nginx Alpine
-FROM nginx:alpine
-COPY --from=builder /app/dist /usr/share/nginx/html
-COPY nginx.conf /etc/nginx/templates/default.conf.template
-COPY token_refresher.sh /docker-entrypoint.d/30-token-refresher.sh
-RUN chmod +x /docker-entrypoint.d/30-token-refresher.sh
+# Stage 2: Serve SPA & hardened zero-dependency Node BFF proxy as non-root user
+FROM node:20-alpine
+WORKDIR /app
+ENV NODE_ENV=production
+ENV PORT=8080
+
+COPY --from=builder --chown=node:node /app/dist ./dist
+COPY --chown=node:node gcp_bff_proxy.mjs server.mjs ./
+
+USER node
 EXPOSE 8080
-CMD ["nginx", "-g", "daemon off;"]
+CMD ["node", "server.mjs"]

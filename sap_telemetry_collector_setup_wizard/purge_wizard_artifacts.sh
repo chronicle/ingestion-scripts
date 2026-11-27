@@ -1,9 +1,10 @@
 #!/bin/bash
 # ==============================================================================
 # SAP Telemetry Collector Setup Wizard - Cloud Run & Infrastructure Teardown Script
-# Purges all GCP resources provisioned by the deployment script and setup wizard.
+# Purges all GCP resources provisioned by the deployment script and setup wizard,
+# including both the current least-privilege IAM roles/SAs and any legacy bindings.
 # ==============================================================================
-set -e
+set -euo pipefail
 
 GREEN='\033[0;32m'
 BLUE='\033[0;34m'
@@ -16,9 +17,10 @@ echo -e "${RED}  SAP Telemetry Collector Setup Wizard - GCP Artifact Teardown & 
 echo -e "${RED}==============================================================================${NC}"
 
 # 1. Detect Active GCP Project
+PROJECT_ID=""
 CURRENT_PROJECT=$(gcloud config get-value project 2>/dev/null || true)
 if [ -n "$CURRENT_PROJECT" ] && [ "$CURRENT_PROJECT" != "(unset)" ]; then
-  read -p "Target GCP Project ID for Purge [${CURRENT_PROJECT}]? (Y/n): " USE_ACTIVE
+  read -r -p "Target GCP Project ID for Purge [${CURRENT_PROJECT}]? (Y/n): " USE_ACTIVE
   USE_ACTIVE=${USE_ACTIVE:-Y}
   if [[ "$USE_ACTIVE" =~ ^[Yy]$ ]]; then
     PROJECT_ID="$CURRENT_PROJECT"
@@ -26,7 +28,7 @@ if [ -n "$CURRENT_PROJECT" ] && [ "$CURRENT_PROJECT" != "(unset)" ]; then
 fi
 
 if [ -z "$PROJECT_ID" ]; then
-  read -p "Enter Google Cloud Project ID to purge: " PROJECT_ID
+  read -r -p "Enter Google Cloud Project ID to purge: " PROJECT_ID
 fi
 
 if [ -z "$PROJECT_ID" ]; then
@@ -34,13 +36,21 @@ if [ -z "$PROJECT_ID" ]; then
   exit 1
 fi
 
+if [[ ! "$PROJECT_ID" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
+  echo -e "${RED}[ERROR] Invalid GCP Project ID format: '${PROJECT_ID}'. Exiting.${NC}"
+  exit 1
+fi
+
 # Prompt for custom GCS Bucket Name
-read -p "Enter GCS Bucket Name to purge (e.g. sap-telemetry-collector-configuration) [press Enter to auto-detect]: " TARGET_BUCKET_NAME
+read -r -p "Enter GCS Bucket Name to purge (e.g. sap-telemetry-collector-configuration) [press Enter to auto-detect]: " TARGET_BUCKET_NAME
 TARGET_BUCKET_NAME=$(echo "$TARGET_BUCKET_NAME" | sed 's|^gs://||')
 
 REGION="${REGION:-us-central1}"
 SERVICE_NAME="sap-telemetry-collector-setup-wizard"
-SA_EMAIL="sap-collector-wizard-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+WIZARD_SA_EMAIL="sap-collector-wizard-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+VM_SA_EMAIL="sap-collector-vm-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+LEGACY_CUSTOM_ROLE_ID="sapTelemetryWizardProvisioner"
+LEGACY_CUSTOM_ROLE_NAME="projects/${PROJECT_ID}/roles/${LEGACY_CUSTOM_ROLE_ID}"
 GCE_VM_NAME="sap-telemetry-collector-vm"
 
 # Dynamically resolve GCE VM Zone if instance exists
@@ -66,8 +76,8 @@ fi
 echo -e "\n${RED}[WARNING] This script will permanently delete the following GCP resources in project '${PROJECT_ID}':${NC}"
 echo -e "  1. Cloud Run Service: ${SERVICE_NAME} in region ${REGION}"
 echo -e "  2. Compute Engine VM: ${GCE_VM_NAME} in zone ${ZONE}"
-echo -e "  3. Service Account IAM Policy Bindings (Core Roles)"
-echo -e "  4. Service Account: ${SA_EMAIL}"
+echo -e "  3. IAM Policy Bindings for ${WIZARD_SA_EMAIL} and ${VM_SA_EMAIL}"
+echo -e "  4. Service Accounts: ${WIZARD_SA_EMAIL} and ${VM_SA_EMAIL}"
 if [ ${#BUCKETS_TO_DELETE[@]} -gt 0 ]; then
   echo -e "  5. Target GCS Bucket(s) to delete:"
   for b in "${BUCKETS_TO_DELETE[@]}"; do
@@ -78,7 +88,7 @@ else
 fi
 echo -e ""
 
-read -p "Are you sure you want to proceed with resource deletion? (y/N): " CONFIRM_PURGE
+read -r -p "Are you sure you want to proceed with resource deletion? (y/N): " CONFIRM_PURGE
 if [[ ! "$CONFIRM_PURGE" =~ ^[Yy]$ ]]; then
   echo -e "${YELLOW}Purge cancelled by user. Exiting without changes.${NC}"
   exit 0
@@ -102,54 +112,65 @@ else
   echo -e "${YELLOW}[SKIP] Compute Engine VM '${GCE_VM_NAME}' not found in zone ${ZONE}.${NC}"
 fi
 
-# 3. Revoke Service Account IAM Policy Bindings
-echo -e "\n${BLUE}[3/5] Revoking IAM Policy Bindings for '${SA_EMAIL}'...${NC}"
+# 3. Revoke Service Account IAM Policy Bindings (current + legacy roles)
+echo -e "\n${BLUE}[3/5] Revoking IAM Policy Bindings...${NC}"
 ROLES=(
   "roles/compute.instanceAdmin.v1"
+  "roles/storage.editor"
+  "roles/storage.objectCreator"
   "roles/storage.admin"
   "roles/iam.serviceAccountAdmin"
   "roles/iam.securityAdmin"
   "roles/iam.serviceAccountUser"
   "roles/secretmanager.admin"
   "roles/logging.logWriter"
+  "${LEGACY_CUSTOM_ROLE_NAME}"
 )
 
 for ROLE in "${ROLES[@]}"; do
-  echo -e "Revoking role binding: ${YELLOW}${ROLE}${NC}"
+  echo -e "Revoking role binding from ${WIZARD_SA_EMAIL}: ${YELLOW}${ROLE}${NC}"
   gcloud projects remove-iam-policy-binding "${PROJECT_ID}" \
-    --member="serviceAccount:${SA_EMAIL}" \
+    --member="serviceAccount:${WIZARD_SA_EMAIL}" \
     --role="${ROLE}" \
     --quiet >/dev/null 2>&1 || true
 done
+
+gcloud iam service-accounts remove-iam-policy-binding "${VM_SA_EMAIL}" \
+  --project="${PROJECT_ID}" \
+  --member="serviceAccount:${WIZARD_SA_EMAIL}" \
+  --role="roles/iam.serviceAccountUser" \
+  --quiet >/dev/null 2>&1 || true
+
+for VM_ROLE in \
+  "roles/secretmanager.secretAccessor" \
+  "roles/monitoring.metricWriter" \
+  "roles/logging.logWriter"; do
+  gcloud projects remove-iam-policy-binding "${PROJECT_ID}" \
+    --member="serviceAccount:${VM_SA_EMAIL}" \
+    --role="${VM_ROLE}" \
+    --quiet >/dev/null 2>&1 || true
+done
+
+LEGACY_ROLE_STATE=$(gcloud iam roles describe "${LEGACY_CUSTOM_ROLE_ID}" --project="${PROJECT_ID}" --format='value(deleted)' 2>/dev/null || echo "MISSING")
+if [ "${LEGACY_ROLE_STATE}" != "MISSING" ] && [ "${LEGACY_ROLE_STATE}" != "True" ] && [ "${LEGACY_ROLE_STATE}" != "true" ]; then
+  gcloud iam roles delete "${LEGACY_CUSTOM_ROLE_ID}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1 || true
+  echo -e "${GREEN}[OK] Legacy custom IAM role ${LEGACY_CUSTOM_ROLE_ID} deleted.${NC}"
+fi
 echo -e "${GREEN}[OK] IAM Policy Bindings revoked successfully.${NC}"
 
-# 4. Delete Service Account
-echo -e "\n${BLUE}[4/5] Deleting Service Account '${SA_EMAIL}'...${NC}"
-if gcloud iam service-accounts describe "${SA_EMAIL}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
-  gcloud iam service-accounts delete "${SA_EMAIL}" --project="${PROJECT_ID}" --quiet
-  echo -e "${GREEN}[OK] Service account deleted.${NC}"
-else
-  echo -e "${YELLOW}[SKIP] Service account '${SA_EMAIL}' not found.${NC}"
-fi
+# 4. Delete Service Accounts
+echo -e "\n${BLUE}[4/5] Deleting Service Accounts...${NC}"
+for SA_TO_DELETE in "${WIZARD_SA_EMAIL}" "${VM_SA_EMAIL}"; do
+  if gcloud iam service-accounts describe "${SA_TO_DELETE}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    gcloud iam service-accounts delete "${SA_TO_DELETE}" --project="${PROJECT_ID}" --quiet
+    echo -e "${GREEN}[OK] Deleted service account ${SA_TO_DELETE}.${NC}"
+  else
+    echo -e "${YELLOW}[SKIP] Service account '${SA_TO_DELETE}' not found.${NC}"
+  fi
+done
 
 # 5. Delete GCS Config & State Bucket(s)
 echo -e "\n${BLUE}[5/5] Purging GCS Configuration & State Bucket(s)...${NC}"
-BUCKETS_TO_DELETE=()
-
-if [ -n "$TARGET_BUCKET_NAME" ]; then
-  BUCKETS_TO_DELETE+=("$TARGET_BUCKET_NAME")
-else
-  echo -e "${YELLOW}Auto-detecting GCS buckets matching 'sap-telemetry-collector-*' in project ${PROJECT_ID}...${NC}"
-  DETECTED=$(gcloud storage buckets list --project="${PROJECT_ID}" --format="value(name)" 2>/dev/null | grep -E "sap-telemetry-collector-|secops-sap-telemetry-collector-wizard" || true)
-  if [ -n "$DETECTED" ]; then
-    while IFS= read -r b; do
-      if [ -n "$b" ]; then
-        BUCKETS_TO_DELETE+=("$b")
-      fi
-    done <<< "$DETECTED"
-  fi
-fi
-
 if [ ${#BUCKETS_TO_DELETE[@]} -eq 0 ]; then
   echo -e "${YELLOW}[SKIP] No matching GCS buckets found to purge.${NC}"
 else
